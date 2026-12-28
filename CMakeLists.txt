@@ -68,7 +68,7 @@ add_executable(coop_probe src/probe/main.cpp src/codes.cpp src/direct_route.cpp 
                           src/video/viewer.cpp src/video/capture.cpp src/video/frame_share_reader.cpp
                           src/audio/audio_win.cpp
                           src/input/pad_win.cpp src/input/pad_sdl.cpp src/input/pad_reader.cpp src/input/network_pad_win.cpp src/input/network_figures_win.cpp
-                          src/figures/guest_figure.cpp)
+                          src/figures/guest_figure.cpp src/figures/guest_marks.cpp)
 target_include_directories(coop_probe PRIVATE src)
 # windowsapp: the WinRT runtime for Windows.Graphics.Capture (src/video/capture.cpp, C++/WinRT headers);
 # mmdevapi: ActivateAudioInterfaceAsync (the process loopback); xinput: the guest's pad (src/input/pad_win.cpp).
@@ -87,7 +87,7 @@ add_executable(skylanders_coop src/probe/main.cpp src/codes.cpp src/direct_route
                                src/video/viewer.cpp src/video/capture.cpp src/video/frame_share_reader.cpp
                                src/audio/audio_win.cpp
                                src/input/pad_win.cpp src/input/pad_sdl.cpp src/input/pad_reader.cpp src/input/network_pad_win.cpp src/input/network_figures_win.cpp
-                               src/figures/guest_figure.cpp)
+                               src/figures/guest_figure.cpp src/figures/guest_marks.cpp)
 target_include_directories(skylanders_coop PRIVATE src)
 target_link_libraries(skylanders_coop PRIVATE datachannel-static opus mfplat mfuuid wmcodecdspuuid ole32 oleaut32 d3d11
                       dxgi windowsapp dwmapi mmdevapi xinput SDL3::SDL3-static)
@@ -100,11 +100,20 @@ endif()
 # network_figures_test: the guest figures' block handshake with a stand-in game side and the guest's file
 # write-back (test/network_figures_test.cpp); exit code 0 when all pass.
 add_executable(network_figures_test test/network_figures_test.cpp src/input/network_figures_win.cpp
-                                    src/figures/guest_figure.cpp)
+                                    src/figures/guest_figure.cpp src/figures/guest_marks.cpp)
 target_include_directories(network_figures_test PRIVATE src)
 if(MSVC)
   target_compile_options(network_figures_test PRIVATE /W4 /utf-8)
   target_compile_definitions(network_figures_test PRIVATE NOMINMAX)
+endif()
+
+# guest_marks_test: the guest's own favourites, pins and last played ones: the messages from a good, a broken and an older
+# other side, and the guest's list files (test/guest_marks_test.cpp); exit code 0 when all pass.
+add_executable(guest_marks_test test/guest_marks_test.cpp src/figures/guest_marks.cpp)
+target_include_directories(guest_marks_test PRIVATE src)
+if(MSVC)
+  target_compile_options(guest_marks_test PRIVATE /W4 /utf-8)
+  target_compile_definitions(guest_marks_test PRIVATE NOMINMAX)
 endif()
 
 # codes_layout_test: the host's offer and the guest's answer, made in-process as the program makes them, each fit a

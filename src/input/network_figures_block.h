@@ -8,6 +8,10 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace coop::figures {
+struct GuestMarks;  // figures/guest_marks.h
+}
+
 namespace coop::input {
 
 // One block per guest slot (--slot, as network_pad_block.h). Slot 0 keeps the first
@@ -76,6 +80,48 @@ struct NetworkFiguresDataBlock {
 };
 static_assert(sizeof(NetworkFiguresDataBlock) == 1117240, "the game's layout");
 
+// The guest's own favourites, picked versions, pins, last played ones and wheel (src/figures/guest_marks.h), behind that
+// (2026-12-27); again the block's size says whether the part is there. `marks_sequence` is odd while the add-on writes them,
+// `marks_game` the game they were read for (0: there are none). The game writes which one it is into `game` and counts `asked`
+// up; a game from before never does, and then the guest isn't asked. What the guest changes in the game comes in
+// changes[change_sequence % kMarkChanges], then the count up. skylanders-portal's portal/guest_marks.h has the same.
+inline constexpr size_t kMarkText = 128;
+inline constexpr size_t kMarkLines = 512;
+inline constexpr size_t kMarkPins = 64;
+inline constexpr size_t kMarkRecent = 12;
+inline constexpr size_t kMarkChanges = 32;
+inline constexpr size_t kWheelPlaces = 8;
+struct NetworkMarkEntry {
+  int16_t figures[2] = {-1, -1};  // places in the guest's list; a Swapper's top and bottom half, else the second is -1
+  bool operator==(const NetworkMarkEntry&) const = default;
+};
+struct NetworkMarkChange {
+  uint32_t kind;  // figures::MarkKind
+  NetworkMarkEntry figures;
+  char text[kMarkText];
+};
+static_assert(sizeof(NetworkMarkChange) == 136, "the game's layout");
+struct NetworkFiguresMarksBlock {
+  NetworkFiguresDataBlock data;
+  uint32_t marks_sequence;
+  uint32_t marks_game;
+  uint32_t favourite_count;
+  uint32_t version_count;
+  uint32_t pinned_count;
+  uint32_t recent_count;
+  NetworkMarkEntry wheel[kWheelPlaces];
+  NetworkMarkEntry pinned[kMarkPins];
+  NetworkMarkEntry recent[kMarkRecent];
+  char favourites[kMarkLines][kMarkText];
+  char versions[kMarkLines][kMarkText];
+  uint32_t asked;
+  uint32_t game;
+  uint32_t change_sequence;
+  uint32_t reserved;
+  NetworkMarkChange changes[kMarkChanges];
+};
+static_assert(sizeof(NetworkFiguresMarksBlock) == 1253040, "the game's layout");
+
 // Creates the block on the host, hands the guest's figure to the game and reads back what the game wrote.
 class NetworkFiguresWriter {
  public:
@@ -91,18 +137,27 @@ class NetworkFiguresWriter {
   // What the game wrote into the figure since the last call: true and kFigureSize bytes into `out`. The game writes
   // `written` from its own thread before counting up; a copy is kept only if the count didn't move while copying.
   bool TakeWritten(uint8_t* out);
-  // The guest's own figures for the game's portal menu (at most kGuestListAll; none: an empty list).
+  // The guest's own figures for the game's portal menu (at most kGuestListAll; none: an empty list). Forgets the marks.
   void SetList(const NetworkFigureEntry* entries, size_t count);
   // What list entry `index` holds (a kFigureSize dump). SetList forgets them all.
   void SetData(size_t index, const uint8_t* figure);
   // The game's newest pick since the last call: true and the list index (-1: off) in `index`.
   bool TakePick(int32_t* index);
+  // The guest's own lists for `game`, whose places are the list's as it is now; 0: none.
+  void SetMarks(uint32_t game, const figures::GuestMarks& marks);
+  // The game asked for the guest's lists since the last call: true and its number.
+  bool TakeAsked(uint32_t* game);
+  // The next change the guest made in the game: true and the change as the game wrote it (not checked).
+  bool TakeChange(NetworkMarkChange* change);
 
  private:
   void* mapping_ = nullptr;
   NetworkFiguresBlock* view_ = nullptr;
   NetworkFiguresDataBlock* data_ = nullptr;  // the same view, when it has the figures' data
   NetworkFiguresLongBlock* long_ = nullptr;  // the same view when it has the longer list's part
+  NetworkFiguresMarksBlock* marks_ = nullptr;  // the same view when it has the guest's own lists
+  uint32_t asked_seen_ = 0;  // from 0: a game that asked before this add-on started is answered too
+  uint32_t change_seen_ = 0;
   uint32_t written_seen_ = 0;
   uint32_t odd_seen_ = 0;            // TakeWritten: the odd count last seen (0 is even: none)
   unsigned long long odd_since_ms_ = 0;  // when it was first seen (GetTickCount64)

@@ -31,6 +31,10 @@ FIGURES_BLOCK = "Local\\SkylandersNetworkFigures"  # src/input/network_figures_b
 PRESENT, FIGURE, WRITTEN_SEQUENCE, WRITTEN, BLOCK_SIZE = 16, 20, 1044, 1048, 2072
 # Version 2 (the pick in the game): list_sequence, list_count, list[256] of 64 bytes, pick_sequence, pick_index.
 LIST_COUNT, LIST, PICK_SEQUENCE, PICK_INDEX, BLOCK_SIZE_V2 = 2076, 2080, 18464, 18468, 18472
+# The guest's own lists (NetworkFiguresMarksBlock): marks_game, favourite_count, the first favourite, then the game's part:
+# asked, game, change_sequence, and changes[32] of 136 bytes (kind, two places, text).
+MARKS_GAME, MARKS_FAVOURITES, FAVOURITES = 1117244, 1117248, 1117600
+ASKED, GAME, CHANGE_SEQUENCE, CHANGES, BLOCK_SIZE_MARKS = 1248672, 1248676, 1248680, 1248688, 1253040
 FIGURE_SIZE = 1024
 FLIPPED = 0x100
 
@@ -142,6 +146,36 @@ def fake_game_pick(index):
         close()
 
 
+def fake_game_marks(game=None, change=None):
+    """The game's side of the guest's own lists: `game` asks for them (1 to 6), `change` = (kind, place, text) is one change
+    the guest made. Returns a line to print."""
+    opened = open_block(BLOCK_SIZE_MARKS)
+    if not opened:
+        return "fake game: no figures block with the guest's lists"
+    block, close = opened
+
+    def number(at):
+        return int.from_bytes(bytes(block[at:at + 4]), "little")
+
+    def put(at, value):
+        block[at:at + 4] = list((value & 0xFFFFFFFF).to_bytes(4, "little"))
+
+    try:
+        if game is not None:
+            put(GAME, game)
+            put(ASKED, number(ASKED) + 1)
+            return "fake game: asked for the guest's lists for game %d" % game
+        kind, place, text = change
+        first = bytes(block[FAVOURITES:FAVOURITES + 128]).split(b"\0")[0].decode("utf-8", "replace")
+        at = CHANGES + number(CHANGE_SEQUENCE) % 32 * 136
+        raw = kind.to_bytes(4, "little") + place.to_bytes(2, "little", signed=True) + b"\xff\xff"
+        block[at:at + 136] = list(raw + text.encode("utf-8").ljust(128, b"\0"))
+        put(CHANGE_SEQUENCE, number(CHANGE_SEQUENCE) + 1)
+        return "fake game: lists for game %d, %d favourites (%s), change %d" % (number(MARKS_GAME), number(MARKS_FAVOURITES), first, kind)
+    finally:
+        close()
+
+
 def check_written_back(path, original):
     """The guest's file holds the fake game's write; the backup holds the original."""
     expected = bytearray(original)
@@ -178,6 +212,9 @@ def main():
     ap.add_argument("--figures-dir", help="the guest lists these figure files (a scratch copy)")
     ap.add_argument("--fake-game-pick", type=int, default=None,
                     help="on FIGURE LIST the stand-in game picks this index of the guest's list")
+    ap.add_argument("--fake-game-marks", type=int, default=None, metavar="GAME",
+                    help="with --figures-dir: the stand-in game asks for the guest's own lists for this game (1 to 6), makes the "
+                         "first figure the last played one and \"Probe\" a favourite; both have to be in the folder's files then")
     ap.add_argument("--no-figure-save", action="store_true",
                     help="the guest's add-on drops the writes: the file must stay as it was, with no backup")
     ap.add_argument("--pad-script", help="the guest's scripted pad (coop_probe join --pad-script=)")
@@ -213,6 +250,7 @@ def main():
     guest_extra = [a for a in extra if not a.startswith(("--size=", "--log="))]
     guest = subprocess.Popen([args.guest_exe or args.exe, "join"] + guest_extra + guest_figure, **common)
     lines = queue.Queue()
+    marks_said = []
     for name, proc in (("host", host), ("guest", guest)):
         threading.Thread(target=reader, args=(name, proc, lines), daemon=True).start()
 
@@ -274,6 +312,13 @@ def main():
                 planned_end = True
             if name == "host" and line.startswith("FIGURE LIST ") and args.fake_game_pick is not None:
                 print(fake_game_pick(args.fake_game_pick))
+            if name == "host" and line.startswith("FIGURE LIST ") and args.fake_game_marks:
+                print(fake_game_marks(game=args.fake_game_marks))
+            if name == "host" and line.startswith("FIGURE MARKS ") and args.fake_game_marks:
+                print(fake_game_marks(change=(1, -1, "Probe")))
+                print(fake_game_marks(change=(4, 0, "")))
+            if name == "guest" and line.startswith("FIGURE MARK "):
+                marks_said.append(line.split()[-1])
             if name == "host" and line == "FIGURE ON" and args.fake_game_write:
                 print(fake_game_write())
     for name, proc in (("host", host), ("guest", guest)):
@@ -295,6 +340,13 @@ def main():
     if args.figures_dir and (not list_sent or list_sent != list_came):
         print("the guest's figure list: %s sent, %s came" % (list_sent, list_came))
         result = 1
+    if args.fake_game_marks:
+        path = os.path.join(args.figures_dir, "portal_menu_favourites_p1.txt")
+        text = open(path, encoding="utf-8").read().split("\n") if os.path.exists(path) else []
+        wanted = ["NOT_SAVED"] * 2 if args.no_figure_save else ["SAVED"] * 2
+        print("the guest's lists: %s, favourites now %s" % (marks_said, [t for t in text if t]))
+        if marks_said != wanted or ("Probe" in text) == bool(args.no_figure_save):
+            result = 1
     if args.end_host is not None and not planned_end:
         print("the guest did not hear of the planned end")
         result = 1

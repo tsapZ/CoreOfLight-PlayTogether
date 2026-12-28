@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include "figures/guest_figure.h"
+#include "figures/guest_marks.h"
 #include "input/network_figures_block.h"
 
 namespace {
@@ -150,9 +151,88 @@ void BlockOddSequenceRepaired() {
       coop::input::NetworkFiguresWriter writer(kTestBlock);
       CHECK(writer.ok());
       CHECK((block->sequence & 1) == 0);
+      // The block of an older add-on, held by a running game: no room for the guest's own lists, everything else goes on.
+      coop::figures::GuestMarks marks;
+      marks.favourites = {"Spyro"};
+      writer.SetMarks(1, marks);
+      uint32_t game = 0;
+      coop::input::NetworkMarkChange change;
+      CHECK(!writer.TakeAsked(&game) && !writer.TakeChange(&change));
     }
     UnmapViewOfFile(block);
   }
+  CloseHandle(mapping);
+}
+
+// The guest's own lists in the block: the game asks, the add-on writes them, the game's changes come one by one.
+void BlockMarks() {
+  using coop::input::NetworkFiguresMarksBlock;
+  constexpr wchar_t kName[] = L"Local\\SkylandersNetworkFiguresTestMarks";
+  HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(NetworkFiguresMarksBlock), kName);
+  CHECK(mapping != nullptr);
+  if (!mapping) return;
+  auto* game = static_cast<NetworkFiguresMarksBlock*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0));
+  CHECK(game != nullptr);
+  if (!game) {
+    CloseHandle(mapping);
+    return;
+  }
+  // From an earlier session: a question of the game that still runs, a change that was for the guest before.
+  game->game = 4;
+  game->asked = 1;
+  game->change_sequence = 5;
+  game->marks_sequence = 3;
+  game->marks_game = 4;
+  {
+    coop::input::NetworkFiguresWriter writer(kName);
+    CHECK(writer.ok());
+    CHECK((game->marks_sequence & 1) == 0 && game->marks_game == 0);  // nothing of the guest before
+    uint32_t asked = 0;
+    CHECK(writer.TakeAsked(&asked) && asked == 4);
+    CHECK(!writer.TakeAsked(&asked));
+    coop::input::NetworkMarkChange change;
+    CHECK(!writer.TakeChange(&change));
+
+    coop::figures::GuestMarks marks;
+    marks.favourites = {"Spyro", "Zap"};
+    marks.versions = {"Spyro\tDark Spyro"};
+    marks.wheel[7].figures[0] = 2;
+    marks.pinned.resize(1);
+    marks.pinned[0].figures[0] = 3;
+    marks.recent.resize(1);
+    marks.recent[0].figures[0] = 1;
+    const uint32_t sequence = game->marks_sequence;
+    writer.SetMarks(4, marks);
+    CHECK(game->marks_sequence == sequence + 2 && game->marks_game == 4);
+    CHECK(game->favourite_count == 2 && std::strcmp(game->favourites[1], "Zap") == 0);
+    CHECK(game->version_count == 1 && std::strcmp(game->versions[0], "Spyro\tDark Spyro") == 0);
+    CHECK(game->wheel[7].figures[0] == 2 && game->wheel[0].figures[0] == -1);
+    CHECK(game->pinned_count == 1 && game->pinned[0].figures[0] == 3 && game->pinned[0].figures[1] == -1);
+    CHECK(game->recent_count == 1 && game->recent[0].figures[0] == 1);
+
+    // The game's changes, each once and in their order; more than there are places: the newest ones.
+    const auto write = [&](uint32_t kind) {
+      game->changes[game->change_sequence % coop::input::kMarkChanges].kind = kind;
+      MemoryBarrier();
+      ++game->change_sequence;
+    };
+    write(1);
+    write(2);
+    CHECK(writer.TakeChange(&change) && change.kind == 1);
+    CHECK(writer.TakeChange(&change) && change.kind == 2);
+    CHECK(!writer.TakeChange(&change));
+    for (uint32_t i = 0; i < 40; ++i) write(100 + i);
+    int taken = 0;
+    while (writer.TakeChange(&change)) CHECK(change.kind == 108 + uint32_t(taken++));
+    CHECK(taken == 32);
+
+    // A new list of figures: the places in the lists were the old one's.
+    writer.SetList(nullptr, 0);
+    CHECK(game->marks_game == 0 && game->favourite_count == 0);
+    writer.SetMarks(4, marks);
+  }
+  CHECK(game->marks_game == 0 && (game->marks_sequence & 1) == 0);  // gone with the guest
+  UnmapViewOfFile(game);
   CloseHandle(mapping);
 }
 
@@ -213,6 +293,7 @@ void GuestFile() {
 int main() {
   BlockHandshake();
   BlockOddSequenceRepaired();
+  BlockMarks();
   GuestFile();
   std::printf(g_failed == 0 ? "network_figures_test: all passed\n" : "network_figures_test: %d failed\n", g_failed);
   return g_failed == 0 ? 0 : 1;

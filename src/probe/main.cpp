@@ -86,6 +86,9 @@
 //   FIGURE DATA <n>                  host: that many of the list's figures came with what they hold (said at the last)
 //   FIGURE PICK <i> | PICK OFF       host: the guest picked list entry i in the game (or took it off)
 //   FIGURE PICKED <i> | PICK_REFUSED guest: that file sent; or an index not on its list, refused
+//   FIGURE MARKS_SENT <f> <v> <p> <r>   guest: the host's game asked, their own favourites, versions, pins and last played ones went out
+//   FIGURE MARKS <game>              host: they came, for the game's portal menu and swap wheel (src/figures/guest_marks.h)
+//   FIGURE MARK SAVED | NO_CHANGE | REFUSED | FAILED | NOT_SAVED   guest: one change from the game into their own lists
 //   PEER <id> <variant> <name in hex>   once: who sits at the other end (--me= on their side; src/who.h)
 //   NET nat=<none|normal|strict|unknown> stun=<yes|no> map=<pcp|natpmp|upnp|no|refused|second_router|late> ipv6=<yes|no>
 //       vpn=<yes|no>                 both, before their code: this PC's network (net/connect_help.h); map: the router's port,
@@ -144,6 +147,7 @@
 #include "who.h"
 #include "figures/figure_choice.h"
 #include "figures/guest_figure.h"
+#include "figures/guest_marks.h"
 #include "video/h264.h"
 #include "video/rate_control.h"
 #include "audio/audio.h"
@@ -453,7 +457,8 @@ constexpr bool AllDifferent(std::initializer_list<uint8_t> kinds) {
   return true;
 }
 static_assert(AllDifferent({kFigurePut, kFigureOff, kFigureWritten, kFigureList, kFigurePick, kFigureListMore, kFigureData, kGameParty,
-                            kQuit, coop::kWho, coop::kReport, coop::net::kOwnGame}));
+                            kQuit, coop::kWho, coop::kReport, coop::net::kOwnGame, coop::figures::kMarksWanted, coop::figures::kMarks,
+                            coop::figures::kMarkChange}));
 // coop::kWho ('N', both sides, once): the player's name and picture (src/who.h).
 // The pick in the game: kFigureList (guest) carries a count (2 bytes,
 // little endian) and that many NetworkFigureEntry (64 bytes: id, variant, name), no figure data; kFigurePick
@@ -1561,6 +1566,8 @@ int Run(const Options& options) {
   std::condition_variable figure_cv;
   std::deque<coop::figures::FigureBytes> figure_written;  // write-backs not in a file yet (figure_mutex; at most 16)
   std::optional<int32_t> figure_pick;  // the host's newest pick from the list, not handled yet (figure_mutex)
+  std::optional<uint32_t> marks_wanted;  // guest: the host's game asked for our own lists (figure_mutex)
+  std::deque<coop::figures::NetworkMarkChange> mark_changes;  // guest: what changed there, not in a file yet (figure_mutex; at most 64)
   std::promise<void> closed;
   std::atomic<bool> closed_set{false};
   std::mutex frames_mutex;
@@ -1638,6 +1645,8 @@ int Run(const Options& options) {
   std::atomic<int> figure_puts{0}, figure_offs{0};  // host: counted in the callback, said by host_figure_thread
   std::atomic<int> figure_lists{0}, figure_list_count{0};  // host: the guest's lists (the same way)
   std::atomic<int> figure_datas{0};                        // host: the list's figures whose data came
+  std::atomic<uint32_t> marks_came{0};                     // host: the game the guest's own lists came for, not said yet
+  std::atomic<uint32_t> marks_game_asked{0};               // host: the game that asked for them; every new figure list needs them again
   std::vector<coop::input::NetworkFigureEntry> figure_list;  // host: all parts so far; only the control channel callback uses it
   std::jthread host_figure_thread;
   // Our report lines to the other side (peer_report.h), from here only.
@@ -1808,6 +1817,9 @@ int Run(const Options& options) {
               if (index >= figure_list.size()) return;
               game_figures->SetData(index, reinterpret_cast<const uint8_t*>(data.data() + 3));
               ++figure_datas;
+            } else if (uint32_t game = 0; const auto marks = coop::figures::ParseMarks(data, figure_list.size(), game)) {
+              game_figures->SetMarks(game, *marks);
+              marks_came = game;
             }
           },
           [](rtc::string) {});
@@ -1816,6 +1828,19 @@ int Run(const Options& options) {
         coop::figures::FigureBytes written{};
         int puts_seen = 0, offs_seen = 0, lists_seen = 0;
         bool datas_said = false;
+        bool ask_marks = false;
+        const auto to_guest = [&](const rtc::binary& message) {
+          std::shared_ptr<rtc::DataChannel> channel;
+          {
+            std::lock_guard lock(mutex);
+            channel = control;
+          }
+          SendQuietly(channel, message);
+        };
+        const auto send_changes = [&] {
+          coop::figures::NetworkMarkChange change;
+          while (game_figures->TakeChange(&change)) to_guest(coop::figures::MarkChangeMessage(change));
+        };
         const auto send_written = [&] {
           if (!game_figures->TakeWritten(written.data())) return;
           std::shared_ptr<rtc::DataChannel> channel;
@@ -1838,12 +1863,25 @@ int Run(const Options& options) {
           if (const int n = figure_lists.load(); n != lists_seen) {
             lists_seen = n;
             Say("FIGURE LIST " + std::to_string(figure_list_count.load()));
+            ask_marks = true;
             datas_said = false;
           }
           if (const int n = figure_datas.load(); !datas_said && n > 0 && n >= figure_list_count.load()) {
             datas_said = true;
             Say("FIGURE DATA " + std::to_string(n));
           }
+          // The guest's own favourites and last played ones: once the guest's list is here, so a guest without one isn't
+          // asked. An older add-on leaves the question out and nothing comes.
+          if (uint32_t game = 0; game_figures->TakeAsked(&game)) {
+            marks_game_asked = game;
+            ask_marks = true;
+          }
+          if (const uint32_t game = marks_game_asked; ask_marks && game && lists_seen > 0) {
+            to_guest(coop::figures::MarksWantedMessage(game));
+            ask_marks = false;
+          }
+          if (const uint32_t game = marks_came.exchange(0)) Say("FIGURE MARKS " + std::to_string(game));
+          send_changes();
           // The guest's pick in the game's portal menu: the guest's add-on sends that figure (a 'G' as above);
           // -1 takes it off here at once.
           if (int32_t pick = 0; game_figures->TakePick(&pick)) {
@@ -1864,6 +1902,7 @@ int Run(const Options& options) {
           std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         send_written();  // a write the game made just before the end
+        send_changes();
       });
     }
     rtc::DataChannelInit init;
@@ -2785,6 +2824,18 @@ int Run(const Options& options) {
                   figure_cv.notify_one();
                   return;
                 }
+                // Our own lists, and what we changed in them over there: only places of our own list and plain names.
+                const auto wanted = guest_list.empty() ? std::nullopt : coop::figures::ParseMarksWanted(data);
+                const auto change = coop::figures::ParseMarkChange(data, guest_list.size());
+                if (wanted || change) {
+                  {
+                    std::lock_guard figure_lock(figure_mutex);
+                    if (wanted) marks_wanted = wanted;
+                    if (change && mark_changes.size() < 64) mark_changes.push_back(*change);
+                  }
+                  figure_cv.notify_one();
+                  return;
+                }
                 if (!IsFigureMessage(data, kFigureWritten)) return;
                 coop::figures::FigureBytes bytes;
                 std::memcpy(bytes.data(), data.data() + 1, bytes.size());
@@ -3132,9 +3183,47 @@ int Run(const Options& options) {
         // The list's figures picked so far this session: loaded once (one backup each), later picks send the
         // newest bytes (Write keeps them).
         std::map<int32_t, coop::figures::GuestFigure> picked;
+        // Our own favourites, pins and last played ones for the host's game, and what changes there into our files.
+        std::optional<coop::figures::GuestMarkFiles> marks;
+        uint32_t marks_game = 0;
+        int marks_answers = 0, marks_changes = 0;  // a host asks once per start of the game and changes by hand: these have an end
+        if (!guest_list.empty()) {
+          std::vector<std::filesystem::path> files;
+          for (const ListedFigure& figure : guest_list) files.push_back(figure.path);
+          marks.emplace(std::filesystem::path(options.figures_dir), files);
+        }
         const auto control_channel = [&] {
           std::lock_guard lock(mutex);
           return control;
+        };
+        const auto handle_marks = [&] {
+          if (!marks) return;
+          std::optional<uint32_t> wanted;
+          std::deque<coop::figures::NetworkMarkChange> changes;
+          {
+            std::lock_guard figure_lock(figure_mutex);
+            changes.swap(mark_changes);
+            if (sent) wanted.swap(marks_wanted);  // the places are the list's, so that goes first
+          }
+          for (const coop::figures::NetworkMarkChange& change : changes) {
+            if (!marks_game || ++marks_changes > 5000) continue;
+            if (!options.figure_save) {
+              Say("FIGURE MARK NOT_SAVED");
+              continue;
+            }
+            switch (marks->Apply(change, marks_game)) {
+              case coop::figures::GuestMarkFiles::Result::kSaved: Say("FIGURE MARK SAVED"); break;
+              case coop::figures::GuestMarkFiles::Result::kNoChange: Say("FIGURE MARK NO_CHANGE"); break;
+              case coop::figures::GuestMarkFiles::Result::kRefused: Say("FIGURE MARK REFUSED"); break;
+              case coop::figures::GuestMarkFiles::Result::kFailed: Say("FIGURE MARK FAILED"); break;
+            }
+          }
+          if (!wanted || ++marks_answers > 50) return;
+          marks_game = *wanted;
+          const coop::figures::GuestMarks own = marks->Read(marks_game);
+          SendQuietly(control_channel(), coop::figures::MarksMessage(marks_game, own));
+          Say("FIGURE MARKS_SENT " + std::to_string(own.favourites.size()) + " " + std::to_string(own.versions.size()) + " " +
+              std::to_string(own.pinned.size()) + " " + std::to_string(own.recent.size()));
         };
         const auto write_pending = [&](bool wait) {
           std::deque<coop::figures::FigureBytes> writes;
@@ -3143,7 +3232,7 @@ int Run(const Options& options) {
             std::unique_lock figure_lock(figure_mutex);
             if (wait) {
               figure_cv.wait_for(figure_lock, std::chrono::milliseconds(100),
-                                 [&] { return !figure_written.empty() || figure_pick.has_value(); });
+                                 [&] { return !figure_written.empty() || figure_pick.has_value() || !mark_changes.empty(); });
             }
             writes.swap(figure_written);
             pick.swap(figure_pick);
@@ -3217,8 +3306,10 @@ int Run(const Options& options) {
             }
           }
           write_pending(true);
+          handle_marks();
         }
         write_pending(false);
+        handle_marks();
       });
     }
     // The pad: every 4 ms a look at it, out on a change or after 50 ms without one.

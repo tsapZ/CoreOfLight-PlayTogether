@@ -11,4 +11,4 @@ cd /d "%~dp0"
 if not exist out\build\build.ninja (
   cmake -S . -B out\build -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
 )
-cmake --build out\build --target coop_probe skylanders_coop decode_lag decode_time encode_clip network_figures_test codes_layout_test rate_control_test peer_report_test direct_route_test who_test game_link_test router_port_test connect_test fake_router coop_window_standin pad_reader_test keyboard_pad_test figure_choice_test || exit /b 1
+cmake --build out\build --target coop_probe skylanders_coop decode_lag decode_time encode_clip network_figures_test guest_marks_test codes_layout_test rate_control_test peer_report_test direct_route_test who_test game_link_test router_port_test connect_test fake_router coop_window_standin pad_reader_test keyboard_pad_test figure_choice_test || exit /b 1
