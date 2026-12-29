@@ -247,6 +247,15 @@ struct WindowCapture::Impl {
   }
 };
 
+void TextureSize(ID3D11Texture2D* texture, unsigned* width, unsigned* height) {
+  D3D11_TEXTURE2D_DESC whole{};
+  texture->GetDesc(&whole);
+  *width = whole.Width;
+  *height = whole.Height;
+}
+
+void ReleaseTexture(ID3D11Texture2D* texture) { texture->Release(); }
+
 void UseRealPixels() { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
 
 WindowCapture::WindowCapture() : impl_(std::make_shared<Impl>()) {}

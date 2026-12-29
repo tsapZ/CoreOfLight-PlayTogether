@@ -18,6 +18,10 @@ void* FindWindowByTitle(const std::string& part);
 // Whether the window is still there (the game not closed).
 bool WindowAlive(void* hwnd);
 
+// A captured picture's whole size, and letting go of one from WindowCapture::TakeNewest.
+void TextureSize(ID3D11Texture2D* texture, unsigned* width, unsigned* height);
+void ReleaseTexture(ID3D11Texture2D* texture);
+
 // Windows gives this program window sizes in real pixels, not scaled ones. First thing in main.
 void UseRealPixels();
 

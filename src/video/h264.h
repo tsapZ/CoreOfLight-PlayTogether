@@ -2,6 +2,7 @@
 // guest. The encoder is the graphics card's own (NVIDIA, AMD, Intel hardware MFT, fed D3D11 NV12
 // textures) or Microsoft's software one (NV12 in system memory); the decoder is Microsoft's
 // software decoder for now.
+// On Linux only the decoder, through the system's libavcodec (decoder_ffmpeg.cpp).
 #pragma once
 
 #include <cstdint>
@@ -14,6 +15,14 @@ struct IMFDXGIDeviceManager;
 struct ID3D11Texture2D;
 
 namespace coop::video {
+
+// Whether a decoder on the graphics card hands its picture over in memory, so it needs nothing of the window's
+// (Linux); on Windows it works on the viewer's device (Viewer::device_manager).
+#ifdef _WIN32
+inline constexpr bool kCardReadsBack = false;
+#else
+inline constexpr bool kCardReadsBack = true;
+#endif
 
 // MFStartup / MFShutdown for the process; true when Media Foundation is there (not on Windows N
 // without the Media Feature Pack).
@@ -122,6 +131,14 @@ class H264Decoder {
 
 // Whether the system has an HEVC decoder (the Store's HEVC Video Extensions; Windows has none of its own).
 bool HevcDecoderAvailable();
+
+// Whether this system can't decode H.264 at all, so no shared game's picture; `package` is then what to install, `why`
+// what was missing. Only on Linux: Windows brings its own decoder.
+#ifdef _WIN32
+inline bool H264DecoderMissing(std::string*, std::string*) { return false; }
+#else
+bool H264DecoderMissing(std::string* package, std::string* why);
+#endif
 
 // A moving test picture: a gradient with a bar that moves every frame, so every frame differs.
 void FillTestPattern(int width, int height, uint32_t frame, std::vector<uint8_t>& nv12);

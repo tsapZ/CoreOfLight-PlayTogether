@@ -36,6 +36,9 @@ It needs Visual Studio 2022 with the C++ tools, everything else is a submodule. 
 `coop_probe.exe` the same with switches for measuring. The tests lie next to them (`*_test.exe`), `py -3 test\probe_pair.py` plays host and
 friend on one PC.
 
+The guest's side also runs on Linux: [docs/linux.md](docs/linux.md) (`tools/build_linux.sh`). The player's own FFmpeg decodes the
+picture there, nothing of it is in here. Hosting from Linux isn't there yet.
+
 ## License
 
 [MIT](LICENSE). The libraries have their own: libdatachannel and libjuice (MPL-2.0, one file of libjuice is changed while building, see

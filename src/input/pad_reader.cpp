@@ -1,5 +1,6 @@
 #include "input/pad_reader.h"
 
+#include <cmath>
 #include <cstdlib>
 
 namespace coop::input {
@@ -8,6 +9,9 @@ namespace {
 constexpr uint64_t kSdl = uint64_t(1) << 32;
 
 const char* KindOf(uint16_t vendor) {
+#ifndef _WIN32
+  if (vendor == 0x045E) return "Xbox";  // on Windows those come through XInput
+#endif
   return vendor == 0x054C ? "PlayStation" : vendor == 0x057E ? "Nintendo" : "other";
 }
 }  // namespace
@@ -17,6 +21,16 @@ bool InUse(const PadState& pad) {
   constexpr int kTrigger = 60;
   return pad.buttons != 0 || pad.left_trigger > kTrigger || pad.right_trigger > kTrigger || std::abs(pad.lx) > kStick ||
          std::abs(pad.ly) > kStick || std::abs(pad.rx) > kStick || std::abs(pad.ry) > kStick;
+}
+
+PadState TestPattern(int64_t time_us) {
+  constexpr double kTwoPi = 6.283185307179586;
+  const double turn = double(time_us % 1000000) / 1000000.0;
+  PadState pad;
+  pad.lx = int16_t(std::lround(std::cos(turn * kTwoPi) * 30000.0));
+  pad.ly = int16_t(std::lround(std::sin(turn * kTwoPi) * 30000.0));
+  if ((time_us / 250000) % 2 == 0) pad.buttons = 0x1000;  // A
+  return pad;
 }
 
 bool PadReader::Read(int64_t now_us, PadState& out) {

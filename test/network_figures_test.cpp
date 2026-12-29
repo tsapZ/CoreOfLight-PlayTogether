@@ -6,10 +6,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include "figures/guest_figure.h"
 #include "figures/guest_marks.h"
@@ -27,8 +30,6 @@ int g_failed = 0;
     }                                                                   \
   } while (0)
 
-constexpr wchar_t kTestBlock[] = L"Local\\SkylandersNetworkFiguresTest";
-
 coop::figures::FigureBytes MakeFigure(uint8_t serial, uint8_t fill) {
   coop::figures::FigureBytes bytes{};
   for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<uint8_t>(fill + i);
@@ -45,6 +46,9 @@ void WriteAll(const std::filesystem::path& path, const uint8_t* data, size_t siz
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   out.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
 }
+
+#ifdef _WIN32
+constexpr wchar_t kTestBlock[] = L"Local\\SkylandersNetworkFiguresTest";
 
 void BlockHandshake() {
   using coop::input::NetworkFiguresBlock;
@@ -236,9 +240,11 @@ void BlockMarks() {
   CloseHandle(mapping);
 }
 
+#endif  // _WIN32
+
 void GuestFile() {
   namespace fs = std::filesystem;
-  const fs::path dir = fs::temp_directory_path() / ("coop_figures_test_" + std::to_string(GetCurrentProcessId()));
+  const fs::path dir = fs::temp_directory_path() / ("coop_figures_test_" + std::to_string(std::random_device{}()));
   std::error_code ec;
   fs::remove_all(dir, ec);
   fs::create_directories(dir);
@@ -291,9 +297,11 @@ void GuestFile() {
 }  // namespace
 
 int main() {
+#ifdef _WIN32
   BlockHandshake();
   BlockOddSequenceRepaired();
   BlockMarks();
+#endif
   GuestFile();
   std::printf(g_failed == 0 ? "network_figures_test: all passed\n" : "network_figures_test: %d failed\n", g_failed);
   return g_failed == 0 ? 0 : 1;

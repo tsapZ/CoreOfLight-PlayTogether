@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include "platform/sdl_start.h"
+
 namespace coop::input {
 
 struct SdlPads::Open {
@@ -16,20 +18,24 @@ struct SdlPads::Open {
 };
 
 SdlPads::SdlPads() {
+  std::lock_guard lock(platform::SdlStartLock());
   // The stream's window may be behind another one, as with XInput. A thread of SDL's own for the device messages: this
   // program has no SDL window whose messages it could wait for.
   SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#ifdef _WIN32
   SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
   // Xbox pads through SDL's XInput part only (its path says so, see below), never a second time another way.
   SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "0");
   SDL_SetHint(SDL_HINT_JOYSTICK_WGI, "0");
   SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "0");
+#endif
   ready_ = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
 }
 
 SdlPads::~SdlPads() {
   for (const Open& open : open_)
     if (open.pad) SDL_CloseGamepad(open.pad);
+  std::lock_guard lock(platform::SdlStartLock());
   if (ready_) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
@@ -54,7 +60,11 @@ const std::vector<SdlPads::Pad>& SdlPads::Read() {
     open_.push_back({ids[i], pad});
   }
   SDL_free(ids);
-  SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);  // nobody reads them here
+  // Nobody reads the controllers' events; on Linux the others are the window's (video/viewer_sdl.cpp).
+  SDL_FlushEvents(SDL_EVENT_JOYSTICK_AXIS_MOTION, SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED);
+#ifdef _WIN32
+  SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
+#endif
 
   for (const Open& open : open_) {
     if (!open.pad || !SDL_GamepadConnected(open.pad)) continue;

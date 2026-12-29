@@ -3,8 +3,6 @@
 #include <windows.h>
 #include <Xinput.h>
 
-#include <cmath>
-
 namespace coop::input {
 
 bool ReadPad(int user, PadState& out) {
@@ -18,16 +16,6 @@ bool ReadPad(int user, PadState& out) {
   out.rx = state.Gamepad.sThumbRX;
   out.ry = state.Gamepad.sThumbRY;
   return true;
-}
-
-PadState TestPattern(int64_t time_us) {
-  constexpr double kTwoPi = 6.283185307179586;
-  const double turn = double(time_us % 1000000) / 1000000.0;
-  PadState pad;
-  pad.lx = int16_t(std::lround(std::cos(turn * kTwoPi) * 30000.0));
-  pad.ly = int16_t(std::lround(std::sin(turn * kTwoPi) * 30000.0));
-  if ((time_us / 250000) % 2 == 0) pad.buttons = XINPUT_GAMEPAD_A;
-  return pad;
 }
 
 void PollWait(int ms) {

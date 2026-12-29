@@ -199,7 +199,8 @@ def reader(name, proc, out):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--exe", default=os.path.join(ROOT, "out", "build", "coop_probe.exe"))
+    ap.add_argument("--exe", default=os.path.join(ROOT, "out", "build", "coop_probe.exe") if os.name == "nt"
+                    else os.path.join(ROOT, "out", "linux", "coop_probe"))
     ap.add_argument("--guest-exe", help="another build for the guest (skylanders_coop.exe, an older one)")
     ap.add_argument("--close-guest", type=float, default=None,
                     help="closes the guest's window (--show) this many seconds after the start, as a player does")

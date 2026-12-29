@@ -1,14 +1,19 @@
 #include "direct_route.h"
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
+#include "net/sockets.h"
 
+#ifdef _WIN32
 #include <iphlpapi.h>
-
-#include <sstream>
-
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
+#else
+#include <ifaddrs.h>
+#include <net/if.h>
+
+#include <bit>
+#endif
+
+#include <sstream>
 
 namespace coop {
 
@@ -46,10 +51,12 @@ uint32_t ChooseDirect(const std::vector<uint32_t>& remote, const std::vector<Loc
   return detour;
 }
 
-std::string DirectAddress(const std::string& sdp) {
-  const std::vector<uint32_t> remote = HostAddresses(sdp);
-  if (remote.empty()) return {};
+namespace {
 
+#ifdef _WIN32
+
+// This PC's IPv4 addresses, of the network cards that are up.
+std::vector<LocalAddress> LocalAddresses() {
   std::vector<LocalAddress> local;
   MIB_UNICASTIPADDRESS_TABLE* table = nullptr;
   if (GetUnicastIpAddressTable(AF_INET, &table) != NO_ERROR) return {};
@@ -62,15 +69,65 @@ std::string DirectAddress(const std::string& sdp) {
     local.push_back({ntohl(row.Address.Ipv4.sin_addr.s_addr), row.OnLinkPrefixLength, row.InterfaceIndex});
   }
   FreeMibTable(table);
+  return local;
+}
 
-  const uint32_t chosen = ChooseDirect(remote, local, [](uint32_t other) -> uint32_t {
-    SOCKADDR_INET to{};
-    to.Ipv4.sin_family = AF_INET;
-    to.Ipv4.sin_addr.s_addr = htonl(other);
-    MIB_IPFORWARD_ROW2 route{};
-    SOCKADDR_INET from{};
-    return GetBestRoute2(nullptr, 0, nullptr, &to, 0, &route, &from) == NO_ERROR ? route.InterfaceIndex : 0;
-  });
+// The network card packets to `other` leave over (0: unknown).
+uint32_t RouteInterface(uint32_t other, const std::vector<LocalAddress>&) {
+  SOCKADDR_INET to{};
+  to.Ipv4.sin_family = AF_INET;
+  to.Ipv4.sin_addr.s_addr = htonl(other);
+  MIB_IPFORWARD_ROW2 route{};
+  SOCKADDR_INET from{};
+  return GetBestRoute2(nullptr, 0, nullptr, &to, 0, &route, &from) == NO_ERROR ? route.InterfaceIndex : 0;
+}
+
+#else
+
+std::vector<LocalAddress> LocalAddresses() {
+  std::vector<LocalAddress> local;
+  ifaddrs* all = nullptr;
+  if (getifaddrs(&all) != 0) return {};
+  for (const ifaddrs* one = all; one; one = one->ifa_next) {
+    if (!one->ifa_addr || !one->ifa_netmask || one->ifa_addr->sa_family != AF_INET || !(one->ifa_flags & IFF_UP)) continue;
+    const auto ip = [](const sockaddr* a) { return ntohl(reinterpret_cast<const sockaddr_in*>(a)->sin_addr.s_addr); };
+    local.push_back({ip(one->ifa_addr), std::popcount(ip(one->ifa_netmask)), if_nametoindex(one->ifa_name)});
+  }
+  freeifaddrs(all);
+  return local;
+}
+
+// A UDP socket "connected" to `other` sends nothing, but the system then says which own address it would send from:
+// with every rule and table a VPN brings along.
+uint32_t RouteInterface(uint32_t other, const std::vector<LocalAddress>& local) {
+  const net::Socket s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (s == net::kNoSocket) return 0;
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_addr.s_addr = htonl(other);
+  to.sin_port = htons(9);
+  sockaddr_in from{};
+  net::SocketLength size = sizeof(from);
+  const bool known = connect(s, reinterpret_cast<const sockaddr*>(&to), sizeof(to)) == 0 &&
+                     getsockname(s, reinterpret_cast<sockaddr*>(&from), &size) == 0;
+  net::CloseSocket(s);
+  if (!known) return 0;
+  for (const LocalAddress& mine : local) {
+    if (mine.address == ntohl(from.sin_addr.s_addr)) return mine.interface_index;
+  }
+  return 0;
+}
+
+#endif
+
+}  // namespace
+
+std::string DirectAddress(const std::string& sdp) {
+  const std::vector<uint32_t> remote = HostAddresses(sdp);
+  if (remote.empty()) return {};
+  const std::vector<LocalAddress> local = LocalAddresses();
+  const uint32_t chosen =
+      ChooseDirect(remote, local, [&local](uint32_t other) { return RouteInterface(other, local); });
   if (chosen == 0) return {};
   in_addr v4{};
   v4.s_addr = htonl(chosen);

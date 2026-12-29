@@ -589,6 +589,8 @@ void Viewer::ShowTexture(ID3D11Texture2D* source, unsigned subresource, int widt
 }
 
 bool Viewer::closed() const { return impl_->closed; }
+void Viewer::SetNotice(std::string) {}
+void Viewer::SayHold(float) {}
 
 void Viewer::Hide() {
   if (impl_->hwnd) ShowWindowAsync(impl_->hwnd, SW_HIDE);  // another thread's window: not waited for
@@ -598,6 +600,8 @@ bool Viewer::focused() const {
   const HWND front = GetForegroundWindow();
   return front != nullptr && front == impl_->hwnd;
 }
+
+bool Viewer::KeyHeld(int vk) const { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
 
 void Viewer::Stop() {
   impl_->stop = true;

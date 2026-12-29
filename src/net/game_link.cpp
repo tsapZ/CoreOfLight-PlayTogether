@@ -1,20 +1,18 @@
 #include "net/game_link.h"
 
-#include <winsock2.h>
-#include <ws2tcpip.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 
+#include "net/sockets.h"
+
 namespace coop::net {
 namespace {
 
 constexpr size_t kPartySize = 332;   // SuperChargers' description of a session
 constexpr size_t kMostPacket = 1500;
-constexpr DWORD kReportUnreachable = _WSAIOW(IOC_VENDOR, 12);  // SIO_UDP_CONNRESET
 
 // A message is the game's packet behind four bytes: the port it came from and the port it goes to, high byte first.
 constexpr size_t kHead = 4;
@@ -93,27 +91,30 @@ std::optional<OwnGame> ParseOwnGame(const std::byte* data, size_t size) {
 
 GameLink::GameLink(GameLinkSettings settings, Send packet, Send party, Count count)
     : settings_(std::move(settings)), send_packet_(std::move(packet)), send_party_(std::move(party)), count_(std::move(count)) {
-  WSADATA data;
-  if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
+  if (!StartSockets()) {
     error_ = "no network";
     return;
   }
   started_ = true;
   for (const uint16_t port : settings_.ports) {
-    const SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s == INVALID_SOCKET) {
+    const Socket s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s == kNoSocket) {
       error_ = "no socket";
       return;
     }
-    sockets_.push_back(s);
-    BOOL report = FALSE;  // a packet to a game that isn't there yet is no error
-    DWORD returned = 0;
-    WSAIoctl(s, kReportUnreachable, &report, sizeof(report), nullptr, 0, &returned, nullptr, nullptr);
-    u_long nonblocking = 1;
-    ioctlsocket(s, FIONBIO, &nonblocking);
+    sockets_.push_back(uintptr_t(s));
+    IgnoreUnreachable(s);  // a packet to a game that isn't there yet is no error
+    DontBlock(s);
     const sockaddr_in at = Address(Real(settings_.other, settings_.loopback_net), port);
     if (bind(s, reinterpret_cast<const sockaddr*>(&at), sizeof(at)) != 0) {
-      error_ = "port " + std::to_string(port) + " is taken (" + std::to_string(WSAGetLastError()) + ")";
+      const int why = SocketError();
+#ifndef _WIN32
+      if (why == EACCES) {  // Linux keeps the ports below 1024 for root (net.ipv4.ip_unprivileged_port_start)
+        error_ = "port " + std::to_string(port) + " is not for programs of a user here";
+        return;
+      }
+#endif
+      error_ = "port " + std::to_string(port) + " is taken (" + std::to_string(why) + ")";
       return;
     }
   }
@@ -127,8 +128,8 @@ void GameLink::Stop() {
 
 GameLink::~GameLink() {
   Stop();
-  for (const uintptr_t s : sockets_) closesocket(SOCKET(s));
-  if (started_) WSACleanup();
+  for (const uintptr_t s : sockets_) CloseSocket(Socket(s));
+  if (started_) StopSockets();
 }
 
 void GameLink::LookForParty() {
@@ -159,16 +160,16 @@ void GameLink::Run() {
         out_then = out, in_then = in;
       }
     }
-    std::vector<WSAPOLLFD> wait;
-    for (const uintptr_t s : sockets_) wait.push_back({SOCKET(s), POLLRDNORM, 0});
-    if (WSAPoll(wait.data(), ULONG(wait.size()), 100) <= 0) continue;
+    std::vector<PollEntry> wait;
+    for (const uintptr_t s : sockets_) wait.push_back({Socket(s), POLLRDNORM, 0});
+    if (Poll(wait.data(), wait.size(), 100) <= 0) continue;
     for (size_t i = 0; i < wait.size(); ++i) {
       if (!(wait[i].revents & POLLRDNORM)) continue;
       for (;;) {
         sockaddr_in from{};
-        int from_size = sizeof(from);
-        const int got = recvfrom(wait[i].fd, reinterpret_cast<char*>(message.data() + kHead), int(kMostPacket), 0,
-                                 reinterpret_cast<sockaddr*>(&from), &from_size);
+        SocketLength from_size = sizeof(from);
+        const int got = int(recvfrom(wait[i].fd, reinterpret_cast<char*>(message.data() + kHead), int(kMostPacket), 0,
+                                 reinterpret_cast<sockaddr*>(&from), &from_size));
         if (got < 0) break;
         // Only the own game's: another program on this PC could send here too.
         if (ntohl(from.sin_addr.s_addr) != Real(settings_.own, settings_.loopback_net)) continue;
@@ -189,7 +190,7 @@ void GameLink::OnPacket(const std::byte* data, size_t size) {
   if (from == settings_.ports.end() || std::find(settings_.ports.begin(), settings_.ports.end(), port_to) == settings_.ports.end()) return;
   const sockaddr_in to = Address(Real(settings_.own, settings_.loopback_net), port_to);
   ++in_;
-  sendto(SOCKET(sockets_[size_t(from - settings_.ports.begin())]), reinterpret_cast<const char*>(data + kHead), int(size - kHead), 0,
+  sendto(Socket(sockets_[size_t(from - settings_.ports.begin())]), reinterpret_cast<const char*>(data + kHead), int(size - kHead), 0,
          reinterpret_cast<const sockaddr*>(&to), sizeof(to));
 }
 

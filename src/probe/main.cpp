@@ -105,7 +105,9 @@
 
 #include <rtc/rtc.hpp>
 
-#include <d3d11.h>  // the captured window's texture (Release)
+#ifdef _WIN32
+#include <d3d11.h>  // RawRecorder's textures
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -129,20 +131,16 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
-#include <windows.h>
-#include <shellapi.h>
-#include <timeapi.h>
-
-#pragma comment(lib, "winmm.lib")
-
-#include "crash_line.h"
 #include "codes.h"
 #include "direct_route.h"
 #include "net/connect_help.h"
 #include "net/game_link.h"
 #include "peer_report.h"
+#include "platform/platform.h"
+#include "session_messages.h"
 #include "session_tracks.h"
 #include "who.h"
 #include "figures/figure_choice.h"
@@ -151,6 +149,7 @@
 #include "video/h264.h"
 #include "video/rate_control.h"
 #include "audio/audio.h"
+#include "input/leave_hold.h"
 #include "input/network_figures_block.h"
 #include "input/network_pad_block.h"
 #include "input/pad.h"
@@ -163,31 +162,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-// Every wait in this program (the host's frame tick, the guest's resend wait, --line-delay) is a sleep or a condition
-// variable wait, and Windows ends those on its timer tick: 15.6 ms unless the process asks for less (2026-12-14: the
-// delay series' one-way waits came out at whole ticks, 15 ms as 31 and 50 ms as 63, so a 60 fps tick woke 15.6 or
-// 31.2 ms apart). 1 ms for this process only (per process since Windows 10 2004; a little more power, as every game
-// asks for the same), kept while the window is hidden or minimized: Windows 11 drops the request then unless the
-// process opts out of timer throttling. Both calls only ask; on an older Windows the second one fails and nothing
-// else changes.
-// The add-on above the game (2026-12-14): in some test runs beside a WSL build the host's frame loop lost the CPU for
-// 140 to 230 ms at a time and fell seconds behind. The cause stayed unknown (34 runs afterwards had no stall, at either
-// priority), so this is a precaution: when the host's PC is busy, the frame loop should be the last to wait. The
-// add-on's own work per frame is small (the encoder runs on the GPU), so the game loses little.
-void RaisePriority() { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS); }
-
-void PreciseTimers() {
-  timeBeginPeriod(1);
-  PROCESS_POWER_THROTTLING_STATE state{};
-  state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-  state.ControlMask = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
-  state.StateMask = 0;  // in the mask, not set: never throttle the timer resolution
-  SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof(state));
-}
-
 using coop::kAudioPayloadType;
 using coop::kAudioSsrc;
 using coop::kVideoSsrc;
+using namespace coop::messages;
 constexpr int kPayloadType = coop::kVideoPayloadType;
 
 struct Options {
@@ -248,6 +226,8 @@ struct Options {
   bool hw_decode = true;
   // --stats (guest): the window's line with frames, Mbit/s and ping is on from the start (F3 shows and hides it).
   bool stats = false;
+  // --lang=de (guest): the window's own line in German, else English (Core of Light says it).
+  bool german = false;
   // --capture-interval-us=N (host): the window capture's MinUpdateInterval; -1 (tests): Windows' default. 1 ms since
   // 2026-12-14: Windows' own 16 ms dropped every frame of a 60 FPS window that came a little early (41 of 60 a second
   // arrived, the CAPTURED line); the frame loop sets the pace itself
@@ -321,9 +301,8 @@ std::string MaskAddresses(const std::string& text) {
 void LogLine(const std::string& text) {
   std::lock_guard lock(g_log_mutex);
   if (!g_log) return;
-  SYSTEMTIME t;
-  GetLocalTime(&t);
-  std::fprintf(g_log, "%02u:%02u:%02u.%03u %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds,
+  const coop::platform::LocalTime t = coop::platform::Now();
+  std::fprintf(g_log, "%02d:%02d:%02d.%03d %s\n", t.hour, t.minute, t.second, t.millisecond,
                MaskAddresses(text).c_str());
   std::fflush(g_log);
 }
@@ -373,10 +352,10 @@ void LogLibraryLine(const std::string& message) {
 // `slot` > 0 (a host for a second or third guest): its own name, coop_host2_..., so two hosts started in the same
 // second don't write one file; each name keeps its newest ten.
 std::filesystem::path DefaultLogPath(bool host, int slot) {
-  wchar_t exe[MAX_PATH] = {};
-  if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return {};
+  const std::filesystem::path program = coop::platform::ProgramFolder();
+  if (program.empty()) return {};
   std::error_code ec;
-  const std::filesystem::path dir = std::filesystem::path(exe).parent_path() / L"logs";
+  const std::filesystem::path dir = program / L"logs";
   std::filesystem::create_directories(dir, ec);
   if (ec) return {};
   const std::wstring prefix =
@@ -388,10 +367,9 @@ std::filesystem::path DefaultLogPath(bool host, int slot) {
   }
   std::sort(mine.begin(), mine.end());  // oldest first: the names end in the time
   for (size_t i = 0; i + 9 < mine.size(); ++i) std::filesystem::remove(mine[i], ec);
-  SYSTEMTIME t;
-  GetLocalTime(&t);
+  const coop::platform::LocalTime t = coop::platform::Now();
   wchar_t stamp[32];
-  swprintf(stamp, 32, L"%04u%02u%02u-%02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+  swprintf(stamp, 32, L"%04d%02d%02d-%02d%02d%02d", t.year, t.month, t.day, t.hour, t.minute, t.second);
   return dir / (prefix + stamp + L".log");
 }
 
@@ -434,31 +412,6 @@ int64_t NowUs() {
   return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
 }
 
-// Messages on the input channel, first byte the kind.
-enum : uint8_t { kPing = 'P', kFrameShown = 'F', kSoundHeard = 'S', kPad = 'X', kLineRtt = 'T' };
-// Messages on the control channel (reliable, in order), first byte the kind: the guest's figure
-// kFigurePut (guest) and kFigureWritten (host) carry the whole figure after the kind;
-// kFigureOff takes it off (the host's game also takes it off when the add-on ends).
-enum : uint8_t { kFigurePut = 'G', kFigureOff = 'O', kFigureWritten = 'W', kFigureList = 'L', kFigurePick = 'P', kFigureListMore = 'E',
-                kFigureData = 'D' };
-// kQuit (host, the kind alone): the host ends on purpose (its game closed, its run is over), sent just before the
-// control channel closes, so the guest tells it from a dropped connection (Core of Light #65: "Join again" only
-// after a drop).
-constexpr uint8_t kGameParty = 'Y';  // the control channel: a game's session description, for two own copies (net/game_link.h)
-constexpr uint8_t kQuit = 'Q';
-// Every kind on the control channel has its own letter. kGameParty was 'L' until 2026-12-22, the figure list's: the
-// host took each guest's list for a session description and the guest saw only the host's figures (Core of Light #283).
-constexpr bool AllDifferent(std::initializer_list<uint8_t> kinds) {
-  for (auto a = kinds.begin(); a != kinds.end(); ++a) {
-    for (auto b = a + 1; b != kinds.end(); ++b) {
-      if (*a == *b) return false;
-    }
-  }
-  return true;
-}
-static_assert(AllDifferent({kFigurePut, kFigureOff, kFigureWritten, kFigureList, kFigurePick, kFigureListMore, kFigureData, kGameParty,
-                            kQuit, coop::kWho, coop::kReport, coop::net::kOwnGame, coop::figures::kMarksWanted, coop::figures::kMarks,
-                            coop::figures::kMarkChange}));
 // coop::kWho ('N', both sides, once): the player's name and picture (src/who.h).
 // The pick in the game: kFigureList (guest) carries a count (2 bytes,
 // little endian) and that many NetworkFigureEntry (64 bytes: id, variant, name), no figure data; kFigurePick
@@ -1043,38 +996,8 @@ void SendFrameQuietly(const std::shared_ptr<rtc::Track>& track, const std::vecto
   } catch (const std::exception&) {
   }
 }
-// The guest's whole pad state (src/input/pad.h): on every change and at least every 50 ms.
-struct PadMessage {
-  uint8_t kind = kPad;
-  uint32_t seq = 0;
-  int64_t sent_us = 0;
-  coop::input::PadState state;
-};
-struct SoundHeard {
-  uint8_t kind = kSoundHeard;
-  uint32_t seq = 0;  // the 10 ms frame's number (its RTP timestamp / 480)
-};
-struct Ping {
-  uint8_t kind = kPing;
-  uint32_t seq = 0;
-  int64_t sent_us = 0;
-};
-// Host to guest, twice a second while the game's picture runs: the round trip its pings measure (a running mean), for
-// the guest's stats line. An older guest skips it.
-struct LineRtt {
-  uint8_t kind = kLineRtt;
-  uint32_t rtt_us = 0;
-};
-struct FrameShown {
-  uint8_t kind = kFrameShown;
-  uint32_t frame = 0;
-  uint32_t decode_us = 0;
-  int64_t received_us = 0;  // when the guest got the frame (one PC in the tests: the same clock as the host's)
-  int64_t decode_start_us = 0;
-  int64_t first_us = 0;  // when its first packet came (the rate controller: the queue ahead, not the frame's size)
-};
 
-#ifndef COOP_PLAY
+#if !defined(COOP_PLAY) && defined(_WIN32)
 // --record=<file> (tests, coop_probe only): the captured client area as raw BGRA frames, for the quality bench. A
 // staging copy per frame, mapped and written at once: the encode loop waits for it, so a record run measures nothing
 // else. Stops at the frame count or when the window changes size.
@@ -1221,30 +1144,6 @@ bool HasIdr(const rtc::binary& data, bool hevc) {
 constexpr size_t kMaxQueuedFrames = 60;
 constexpr size_t kMaxQueuedSound = 50;
 
-template <typename T>
-rtc::binary Pack(const T& value) {
-  rtc::binary data(sizeof value);
-  std::memcpy(data.data(), &value, sizeof value);
-  return data;
-}
-
-template <typename T>
-bool Unpack(const rtc::binary& data, T& value) {
-  if (data.size() != sizeof value) return false;
-  std::memcpy(&value, data.data(), sizeof value);
-  return true;
-}
-
-// A message an older copy may send shorter (fields were added at its end): at least `oldest` bytes, the missing
-// fields keep their defaults. No version check between host and guest, so both sizes come in.
-template <typename T>
-bool UnpackGrown(const rtc::binary& data, T& value, size_t oldest) {
-  if (data.size() < oldest || data.size() > sizeof value) return false;
-  value = T{};
-  std::memcpy(&value, data.data(), data.size());
-  return true;
-}
-
 double Median(std::vector<double> v) {
   if (v.empty()) return 0;
   std::sort(v.begin(), v.end());
@@ -1299,30 +1198,6 @@ bool ReadLine(std::string& line) {
   return line != "END" && line != "END\r";
 }
 
-// The launcher's "END" on the pipe (its Kick): this friend's session ends on purpose. Looked at now and then from the
-// host's own loops, never waited for: a thread left in a read would hold the input's lock at the program's end.
-// `gone_too`: also when Core of Light itself is gone (its end of the pipe closed). Before a shared game runs nothing else would end this
-// program for up to half an hour, with the router's port open; the same for two own copies all the time. A shared game that runs goes on
-// until its window closes.
-bool AskedToEnd(bool gone_too = false) {
-  const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
-  if (!in || GetFileType(in) != FILE_TYPE_PIPE) return false;
-  static std::string pending;
-  DWORD waiting = 0;
-  while (PeekNamedPipe(in, nullptr, 0, nullptr, &waiting, nullptr) && waiting > 0) {
-    char buf[256];
-    DWORD got = 0;
-    if (!ReadFile(in, buf, std::min<DWORD>(waiting, sizeof buf), &got, nullptr) || got == 0) break;
-    pending.append(buf, got);
-  }
-  for (size_t nl; (nl = pending.find('\n')) != std::string::npos; pending.erase(0, nl + 1)) {
-    std::string line = pending.substr(0, nl);
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line == "END") return true;
-  }
-  return gone_too && !PeekNamedPipe(in, nullptr, 0, nullptr, &waiting, nullptr) && GetLastError() == ERROR_BROKEN_PIPE;
-}
-
 int Run(const Options& options) {
   if (g_log) {
     rtc::InitLogger(rtc::LogLevel::Info, [](rtc::LogLevel, rtc::string message) { LogLibraryLine(message); });
@@ -1357,6 +1232,23 @@ int Run(const Options& options) {
       }
     }
     if (!offer) return 1;
+    // A shared game's picture needs a decoder: said before the reply code, so nobody waits for a picture that can't come.
+    // Core of Light shows its own sentence for the ERROR line, with the package's name out of it (its src/coop_ui.cpp).
+    if (options.show && offer->find("m=video") != std::string::npos) {
+      std::string package, why;
+      if (coop::video::H264DecoderMissing(&package, &why)) {
+        LogLine("no H.264 decoder (" + why + ")");
+        if (package == "SteamOS") {  // linux/decoder_package.h: nothing to install there
+          LogLine("This Deck's video decoder didn't start. Please send a report.");
+          LogLine("Der Video-Decoder dieses Decks startet nicht. Bitte schick einen Bericht.");
+        } else {
+          LogLine("To see your friend's game, install this package and join again: " + package);
+          LogLine("Um das Spiel deines Freundes zu sehen, installiere dieses Paket und tritt noch einmal bei: " + package);
+        }
+        Say("ERROR no H.264 decoder: " + package);
+        return 3;
+      }
+    }
     if (bind.empty()) {
       bind = coop::DirectAddress(*offer);
       if (!bind.empty()) LogLine("a VPN's route to the host is a detour: the connection stays on the network both PCs share");
@@ -1956,7 +1848,7 @@ int Run(const Options& options) {
         },
         [](rtc::string) {});
 
-    if (!help.WaitForCode(gathered_all, [&] { return options.play && AskedToEnd(true); })) {
+    if (!help.WaitForCode(gathered_all, [&] { return options.play && coop::platform::AskedToEnd(true); })) {
       Say("ENDED by the launcher");
       return 0;
     }
@@ -2001,7 +1893,7 @@ int Run(const Options& options) {
       auto open = opened.get_future();
       const auto until = Clock::now() + std::chrono::seconds(60);
       while (open.wait_for(std::chrono::milliseconds(100)) != std::future_status::ready) {
-        if (options.play && AskedToEnd(true)) {
+        if (options.play && coop::platform::AskedToEnd(true)) {
           connection_gone = true;  // one ENDED line
           Say("ENDED by the launcher");
           return 0;
@@ -2106,7 +1998,7 @@ int Run(const Options& options) {
       bool asked_to_end = false;  // the launcher's "END" has to be seen soon here too, or it ends this program by force
       for (int i = 0; i < 50 && !(video_track && video_track->isOpen()) && !connection_gone && !asked_to_end; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        asked_to_end = options.play && AskedToEnd(true);
+        asked_to_end = options.play && coop::platform::AskedToEnd(true);
       }
       size_t rtt_from = 0, shown_from = 0;
       uint64_t check_shown_from = 0;  // the controller's shown bytes when the check began
@@ -2128,7 +2020,7 @@ int Run(const Options& options) {
       std::string error;
       for (auto next = Clock::now(); next < until && !connection_gone && !asked_to_end; next += period) {
         std::this_thread::sleep_until(next);
-        if (options.play && check_frames % 6 == 5 && AskedToEnd(true)) {
+        if (options.play && check_frames % 6 == 5 && coop::platform::AskedToEnd(true)) {
           asked_to_end = true;
           break;
         }
@@ -2231,7 +2123,7 @@ int Run(const Options& options) {
       }
     }
     auto capture_now = std::make_unique<coop::video::WindowCapture>();  // a new one after a failed picture (reopen_video)
-#ifndef COOP_PLAY
+#if !defined(COOP_PLAY) && defined(_WIN32)
     std::unique_ptr<RawRecorder> recorder;
     if (!options.record.empty()) recorder = std::make_unique<RawRecorder>(options.record, options.record_frames);
 #endif
@@ -2288,7 +2180,7 @@ int Run(const Options& options) {
           std::this_thread::sleep_for(std::chrono::milliseconds(100));  // the launcher's "END" has to be seen soon
           if (tries % 5 == 4) window = coop::video::FindWindowByTitle(options.capture);
           // Kicked in the lobby, before the game started; or Core of Light is gone, and nobody will start one.
-          if (AskedToEnd(true)) {
+          if (coop::platform::AskedToEnd(true)) {
             say_goodbye();
             Say("ENDED by the launcher");
             return 0;
@@ -2371,7 +2263,7 @@ int Run(const Options& options) {
     const int rate = options.video ? options.encoder.fps : 50;
     const auto period = std::chrono::microseconds(1'000'000 / rate);
     // The frame loop first among the add-on's own threads too (the network threads stay at the process's level).
-    if (options.raise_priority) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    if (options.raise_priority) coop::platform::RaiseThreadPriority();
     const auto start = Clock::now();
     const auto end = start + std::chrono::seconds(options.seconds);
     std::vector<uint8_t> picture;
@@ -2413,7 +2305,7 @@ int Run(const Options& options) {
         if (!connection_gone) Say("ENDED the game's window closed");
         break;
       }
-      if (options.play && seq % 15 == 0 && AskedToEnd(options.game_link.has_value())) {
+      if (options.play && seq % 15 == 0 && coop::platform::AskedToEnd(options.game_link.has_value())) {
         Say("ENDED by the launcher");
         break;
       }
@@ -2444,11 +2336,11 @@ int Run(const Options& options) {
           encoded.clear();
           // Which part of the window goes out, once and when it changes.
           if (frame_texture && (cx != said_x || cy != said_y || cw != said_w || ch != said_h)) {
-            D3D11_TEXTURE2D_DESC whole{};
-            frame_texture->GetDesc(&whole);
+            unsigned whole_w = 0, whole_h = 0;
+            coop::video::TextureSize(frame_texture, &whole_w, &whole_h);
             char text[120];
-            std::snprintf(text, sizeof text, "HOST picture %d,%d %dx%d of %ux%u source=%s", cx, cy, cw, ch, whole.Width,
-                          whole.Height, capture_now->FromGame() ? "game" : "windows");
+            std::snprintf(text, sizeof text, "HOST picture %d,%d %dx%d of %ux%u source=%s", cx, cy, cw, ch, whole_w,
+                          whole_h, capture_now->FromGame() ? "game" : "windows");
             LogLine(text);
             said_x = cx, said_y = cy, said_w = cw, said_h = ch;
           }
@@ -2459,14 +2351,14 @@ int Run(const Options& options) {
               Remember(frame_sent_us, seq, arrived);
             }
             lock_max = std::max(lock_max, ms_since(lock_start));
-#ifndef COOP_PLAY
+#if !defined(COOP_PLAY) && defined(_WIN32)
             if (recorder) recorder->Write(h264.device(), frame_texture, cx, cy, cw, ch);
 #endif
             const auto encode_start = Clock::now();
             ok = h264.EncodeTexture(frame_texture, cx, cy, cw, ch, int64_t(seq) * 10'000'000 / rate, encoded, &error);
             encode_max = std::max(encode_max, ms_since(encode_start));
             part_encode_max = std::max(part_encode_max, ms_since(encode_start));
-            frame_texture->Release();
+            coop::video::ReleaseTexture(frame_texture);
             taken_at = take_start;
             took = true;
           }
@@ -2932,6 +2824,9 @@ int Run(const Options& options) {
         if (msg.received_us > 0) mean_us(stat_screen_us, NowUs() - msg.received_us);
       };
       viewer->SetStats([&] { return stats_text(window_mark); }, options.stats);
+      if (coop::platform::kPadLeaves && options.play) {
+        viewer->SetNotice(options.german ? "Zum Verlassen Ansicht + Men\xC3\xBC gedr\xC3\xBC" "ckt halten" : "Hold View + Menu to leave");
+      }
       if (!viewer->Start("Skylanders Coop - guest", presented, &error)) {
         Say("ERROR " + error);
         viewer.reset();
@@ -2944,7 +2839,7 @@ int Run(const Options& options) {
     decode_thread = std::thread([&] {
       coop::video::H264Decoder decoder;
       GapWatch decoded_gap("decoded");
-      bool open = false;
+      bool open = false, card_open = false;
       const uint32_t ticks = 90000u / uint32_t(options.encoder.fps);
       std::vector<uint8_t> nv12;
       std::map<uint32_t, int64_t> received_by_frame;  // input frame -> arrival
@@ -2998,7 +2893,7 @@ int Run(const Options& options) {
         std::string error;
         if (!open) {
           // The card with the window (its picture stays there; --snap reads its one frame back).
-          const bool on_card = options.hw_decode && viewer && viewer->device_manager();
+          const bool on_card = options.hw_decode && viewer && (viewer->device_manager() || coop::video::kCardReadsBack);
           if (!decoder.Open(options.encoder.width, options.encoder.height, &error, video_hevc, 0, on_card,
                             on_card ? viewer->device_manager() : nullptr)) {
             Say("ERROR " + error);
@@ -3007,6 +2902,7 @@ int Run(const Options& options) {
           Say("DECODER " + decoder.name() +
               (on_card && !decoder.hardware() ? " (the card refused: " + decoder.hardware_refused() + ")" : ""));
           open = true;
+          card_open = decoder.hardware();
         }
         const int64_t start = NowUs();
         bool got = false;
@@ -3017,6 +2913,10 @@ int Run(const Options& options) {
                             int64_t(item.timestamp) * 1000 / 9, nv12, got, shown_time, &error)) {
           Say("ERROR " + error);
           return;
+        }
+        if (card_open && !decoder.hardware()) {  // Linux: the card says so only with the stream's first header
+          card_open = false;
+          Say("DECODER " + decoder.name() + " (the card refused: " + decoder.hardware_refused() + ")");
         }
         const uint32_t frame = shown_time >= 0 ? uint32_t((shown_time * 9 / 1000 + ticks / 2) / ticks) : 0;
         std::shared_ptr<rtc::DataChannel> channel;
@@ -3126,7 +3026,7 @@ int Run(const Options& options) {
     }
     code_read = Clock::now();
     pc->setRemoteDescription(rtc::Description(*offer, rtc::Description::Type::Offer));
-    if (!help.WaitForCode(gathered_all, [&] { return options.play && AskedToEnd(true); })) {
+    if (!help.WaitForCode(gathered_all, [&] { return options.play && coop::platform::AskedToEnd(true); })) {
       connection_gone = true;  // one ENDED line
       Say("ENDED by the launcher");
       return 0;
@@ -3150,7 +3050,7 @@ int Run(const Options& options) {
           connected_now = true;
           break;
         }
-        if (options.play && AskedToEnd(true)) {
+        if (options.play && coop::platform::AskedToEnd(true)) {
           connection_gone = true;  // one ENDED line
           Say("ENDED by the launcher");
           return 0;
@@ -3314,6 +3214,7 @@ int Run(const Options& options) {
     }
     // The pad: every 4 ms a look at it, out on a change or after 50 ms without one.
     std::atomic<bool> pad_stop{false};
+    std::atomic<bool> pad_leaves{false};  // Back + Start were held for two seconds
     std::thread pad_thread;
     if (options.pad >= 0 || options.pad_test || !options.pad_script.empty()) {
       pad_thread = std::thread([&] {
@@ -3326,6 +3227,7 @@ int Run(const Options& options) {
         if (options.pad == coop::input::kAutoPad && options.pad_script.empty() && !options.pad_test) pads.emplace();
         std::string pad_kind;
         bool have = false;
+        coop::input::LeaveHold leave_hold;
         while (!pad_stop) {
           if (!shares) {  // the guest's controller plays the guest's own copy
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -3351,9 +3253,7 @@ int Run(const Options& options) {
             if (viewer) {
               if (viewer->focused()) {
                 now_state = coop::input::Together(ok ? now_state : coop::input::PadState{},
-                                                  coop::input::KeyboardPad([](int vk) {
-                                                    return (GetAsyncKeyState(vk) & 0x8000) != 0;
-                                                  }));
+                                                  coop::input::KeyboardPad([&](int vk) { return viewer->KeyHeld(vk); }));
               }
               if (!ok) kind = "keyboard";
               ok = true;
@@ -3363,6 +3263,11 @@ int Run(const Options& options) {
             if (!ok && have) ok = true;
           } else {
             ok = coop::input::ReadPad(options.pad, now_state);
+          }
+          if (coop::platform::kPadLeaves && viewer && options.play) {
+            now_state = leave_hold.Step(NowUs(), now_state);
+            viewer->SayHold(leave_hold.Part(NowUs()));
+            if (leave_hold.leave()) pad_leaves = true;
           }
           const auto now = Clock::now();
           if (ok && (!have || !(now_state == last) || now - last_sent >= std::chrono::milliseconds(50))) {
@@ -3393,7 +3298,7 @@ int Run(const Options& options) {
         if (!shares) {
           if (viewer && !hidden) viewer->Hide();
           hidden = true;
-          const bool asked = AskedToEnd(true);
+          const bool asked = coop::platform::AskedToEnd(true);
           if (asked || own_refused) {  // the guest's own copy was closed, or can't be played here
             connection_gone = true;
             try {
@@ -3412,7 +3317,7 @@ int Run(const Options& options) {
           }
           continue;
         }
-        if (options.play && AskedToEnd()) {
+        if (options.play && coop::platform::AskedToEnd()) {
           connection_gone = true;  // one ENDED line; the host sees the connection close, as with a closed window
           Say("ENDED by the launcher");
           break;
@@ -3435,7 +3340,7 @@ int Run(const Options& options) {
             Say(live);
           }
         }
-        if (viewer && viewer->closed()) {
+        if (viewer && (viewer->closed() || pad_leaves)) {
           connection_gone = true;  // one ENDED line: pc->close() below says nothing more
           Say("ENDED the window closed");
           break;
@@ -3507,26 +3412,8 @@ bool ParsePadScript(const std::string& text, std::vector<std::pair<int64_t, uint
   return !out.empty();
 }
 
-// An argument in UTF-8: main's own ones are in the PC's code page, where a user name's umlaut isn't UTF-8 (and a letter
-// the code page doesn't have is lost).
-std::string Utf8Argument(int index) {
-  int count = 0;
-  std::string out;
-  if (LPWSTR* const all = CommandLineToArgvW(GetCommandLineW(), &count)) {
-    if (index < count) {
-      const int size = WideCharToMultiByte(CP_UTF8, 0, all[index], -1, nullptr, 0, nullptr, nullptr);
-      if (size > 1) {
-        out.resize(size_t(size) - 1);
-        WideCharToMultiByte(CP_UTF8, 0, all[index], -1, out.data(), size, nullptr, nullptr);
-      }
-    }
-    LocalFree(all);
-  }
-  return out;
-}
-
 int main(int argc, char** argv) {
-  SetUnhandledExceptionFilter(coop::SayCrash);
+  coop::platform::SayCrashes();
   // Window sizes in real pixels. Without this Windows gives them scaled (at 150 %: two thirds), and the host sent only the
   // top left part of the game's window (Discord, 2026-12-22). --dpi-unaware: the old way, for a test of just that.
   if (argc < 3 || std::strcmp(argv[argc - 1], "--dpi-unaware") != 0) {
@@ -3616,6 +3503,8 @@ int main(int argc, char** argv) {
       options.rate_control = false;
     } else if (arg == "--no-hevc") {
       options.hevc = false;
+    } else if (arg.rfind("--lang=", 0) == 0) {
+      options.german = arg == "--lang=de";
     } else if (arg == "--stats") {
       options.stats = true;
     } else if (arg == "--sw-decode") {
@@ -3662,7 +3551,7 @@ int main(int argc, char** argv) {
         return 64;
       }
     } else if (arg.rfind("--game-link=", 0) == 0) {
-      options.game_link = coop::net::ParseGameLink(Utf8Argument(i).substr(12));
+      options.game_link = coop::net::ParseGameLink(coop::platform::Utf8Argument(i, argv).substr(12));
       if (!options.game_link) {
         std::fprintf(stderr, "--game-link is <own 127.x address>,<the other one's>[,<folder>]\n");
         return 64;
@@ -3729,8 +3618,8 @@ int main(int argc, char** argv) {
       return 64;
     }
   }
-  if (options.precise_timers) PreciseTimers();
-  if (options.raise_priority) RaisePriority();
+  if (options.precise_timers) coop::platform::PreciseTimers();
+  if (options.raise_priority) coop::platform::RaisePriority();
   if (options.play) {
     options.seconds = 0;
     if (options.host && options.game_link) {
@@ -3760,8 +3649,19 @@ int main(int argc, char** argv) {
       if (options.pad < 0 && !options.pad_test) options.pad = coop::input::kAutoPad;
     }
   }
+  // Only where the loops ask AskedToEnd: measuring, SIGTERM ends the program as always.
+  if (options.play) coop::platform::EndWhenTold();
   // For test scripts that start the players' program: nothing is asked of the router of the PC they run on.
-  if (char set[8]; GetEnvironmentVariableA("SKYLANDERS_COOP_NO_ROUTER", set, sizeof set) > 0) options.router = false;
+  if (const char* set = std::getenv("SKYLANDERS_COOP_NO_ROUTER"); set && *set) options.router = false;
+#ifndef COOP_PLAY
+  const bool test_clip = std::getenv("COOP_TEST_CLIP") != nullptr;  // src/linux/host_none.cpp
+#else
+  constexpr bool test_clip = false;
+#endif
+  if (options.host && options.video && !coop::platform::kCanShareGame && !test_clip) {
+    Say("ERROR sharing a game is not there on Linux yet, only joining a friend's");
+    return 64;
+  }
   if (options.host && options.game_link.has_value() == options.own_game.empty()) {
     std::fprintf(stderr, "the host's --game-link and --own-game belong together\n");
     return 64;
@@ -3785,7 +3685,7 @@ int main(int argc, char** argv) {
   if (!log_path.empty()) {
     {
       std::lock_guard lock(g_log_mutex);
-      g_log = _wfopen(log_path.c_str(), L"w");
+      g_log = coop::platform::OpenForWriting(log_path);
     }
     char head[256];
     std::snprintf(head, sizeof head, "skylanders_coop %s: %dx%d %d fps %d kbps, stun %s, figure %s, pad %d",
@@ -3815,7 +3715,5 @@ int main(int argc, char** argv) {
   }
   // All is said and closed: the process ends here, without the DLLs' own goodbye. On a guest's Windows 10 XINPUTUAP.dll
   // crashed in it after every session (0xC0000005 below exit(), 2026-12-22), and the launcher saw a crash.
-  std::fflush(nullptr);
-  TerminateProcess(GetCurrentProcess(), UINT(result));
-  return result;
+  coop::platform::EndNow(result);
 }
