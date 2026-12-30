@@ -13,7 +13,7 @@ list(PREPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 # (and its user name) into the exe that players get.
 if(MSVC)
   file(TO_NATIVE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/" COOP_SOURCE_ROOT)
-  add_compile_options("/d1trimfile:${COOP_SOURCE_ROOT}")
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:/d1trimfile:${COOP_SOURCE_ROOT}>")  # not for the resource compiler
 endif()
 
 # Mbed TLS 3.6 from the submodule, with DTLS-SRTP switched on (libdatachannel's media transport
@@ -92,8 +92,25 @@ target_include_directories(skylanders_coop PRIVATE src)
 target_link_libraries(skylanders_coop PRIVATE datachannel-static opus mfplat mfuuid wmcodecdspuuid ole32 oleaut32 d3d11
                       dxgi windowsapp dwmapi mmdevapi xinput SDL3::SDL3-static)
 target_compile_definitions(skylanders_coop PRIVATE COOP_PLAY)
+# Name and version in the file's properties, Core of Light's own (src/version.rc.in); 0.0.0 when it doesn't say.
+if(WIN32)
+  set(COOP_VERSION "$ENV{CORE_OF_LIGHT_VERSION}")
+  if(COOP_VERSION MATCHES "^([0-9]+)[.]([0-9]+)[.]([0-9]+)(-beta[.]([0-9]+))?$")
+    set(COOP_VERSION_LAST 0)
+    if(CMAKE_MATCH_5)
+      set(COOP_VERSION_LAST ${CMAKE_MATCH_5})
+    endif()
+    set(COOP_VERSION_NUMBERS "${CMAKE_MATCH_1},${CMAKE_MATCH_2},${CMAKE_MATCH_3},${COOP_VERSION_LAST}")
+  else()
+    set(COOP_VERSION "0.0.0")
+    set(COOP_VERSION_NUMBERS "0,0,0,0")
+  endif()
+  enable_language(RC)
+  configure_file(src/version.rc.in ${CMAKE_CURRENT_BINARY_DIR}/version.rc @ONLY)
+  target_sources(skylanders_coop PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/version.rc)
+endif()
 if(MSVC)
-  target_compile_options(skylanders_coop PRIVATE /W4 /utf-8)
+  target_compile_options(skylanders_coop PRIVATE $<$<COMPILE_LANGUAGE:C,CXX>:/W4> $<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
   target_compile_definitions(skylanders_coop PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 endif()
 
